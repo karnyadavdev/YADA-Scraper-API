@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+import weakref
 from dataclasses import dataclass
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
@@ -312,6 +313,8 @@ async def source_bulk_scrape(
         # Unsupported Reddit pages need the generic receiver.  The dedicated
         # route only handles URLs that resolve to a JSON endpoint.
         for url in urls:
+            if reddit_search_target(url):
+                continue
             api_url = reddit_json_url(url)
             if not api_url or not urlparse(api_url).path.lower().endswith(".json"):
                 return None
@@ -1641,9 +1644,120 @@ def reddit_comments_url(url, sub=None):
     return f"{parsed.scheme}://{netloc}/svc/shreddit/comments/r/{sub}/{post.group(1)}"
 
 
+def reddit_canonical_url(url):
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in ("reddit.com", "www.reddit.com", "old.reddit.com", "new.reddit.com", "sh.reddit.com", "embed.reddit.com"):
+        return url
+    post = re.search(r"/comments/([a-z0-9]+)", parsed.path, flags=re.I)
+    if post:
+        rest = parsed.path[post.start():]
+        rest = re.sub(r"\.(?:json|rss)$", "", rest, flags=re.I)
+        if not rest.endswith("/"):
+            rest += "/"
+        out = f"https://www.reddit.com{rest}"
+        if parsed.query:
+            out = f"{out}?{parsed.query}"
+        return out
+    if host not in ("reddit.com", "www.reddit.com"):
+        return urlunparse(("https", "www.reddit.com", parsed.path, parsed.params, parsed.query, parsed.fragment))
+    return url
+
+
+def reddit_search_target(url):
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in ("reddit.com", "www.reddit.com", "old.reddit.com", "new.reddit.com", "sh.reddit.com", "embed.reddit.com"):
+        return None
+    path = parsed.path.rstrip("/").lower()
+    if path.endswith(".json"):
+        path = path[: -len(".json")]
+    if path != "/search" and not path.endswith("/search"):
+        return None
+    params = parse_qs(parsed.query)
+    query = (params.get("q") or [""])[0].strip()
+    sub_match = re.search(r"/r/([^/]+)/", parsed.path, flags=re.I)
+    if sub_match and "subreddit:" not in query.lower():
+        query = f"subreddit:{sub_match.group(1)} {query}".strip()
+    out = {"q": query}
+    for key in ("sort", "t", "type", "restrict_sr"):
+        value = (params.get(key) or [""])[0]
+        if value:
+            out[key] = value
+    return f"https://www.reddit.com/search/?{urlencode(out)}"
+
+
+def _reddit_search_to_html(soup, url):
+    params = parse_qs(urlparse(url).query)
+    query = (params.get("q") or [""])[0]
+    title = f"Reddit search: {query}" if query else "Reddit search"
+    cards = {}
+    order = []
+    for tracker in soup.find_all("search-telemetry-tracker"):
+        hrefs = set()
+        for anchor in tracker.find_all("a", href=True):
+            href = anchor.get("href") or ""
+            if "/comments/" in href:
+                hrefs.add(href.split("?")[0])
+        if len(hrefs) != 1:
+            continue
+        text = _clean_line(" ".join(tracker.get_text(" ", strip=True).split()))
+        text = re.sub(r"\s*votes\s*·\s*comments\s*$", "", text).strip()
+        if len(text) < 60:
+            continue
+        href = next(iter(hrefs))
+        if href not in cards:
+            cards[href] = []
+            order.append(href)
+        cards[href].append(text)
+    lines = []
+    for href in order:
+        texts = cards[href]
+        main = max(texts, key=len)
+        lines.append(main[:400])
+        lines.append(f"https://www.reddit.com{href}")
+        for extra in texts:
+            if extra is main or len(extra) < 60 or extra in main:
+                continue
+            lines.append(f"comment: {extra[:200]}")
+    if len(lines) < 2:
+        lines = []
+        seen = set()
+        for anchor in soup.find_all("a", href=True):
+            href = anchor.get("href") or ""
+            if "/comments/" not in href:
+                continue
+            text = _clean_line(anchor.get_text(" ", strip=True))
+            if len(text) < 15 or re.fullmatch(r"\d+\s*comments?", text, flags=re.I):
+                continue
+            key = href.split("?")[0]
+            if key in seen:
+                continue
+            seen.add(key)
+            sub_match = re.search(r"/r/([^/]+)/", href, flags=re.I)
+            prefix = f"r/{sub_match.group(1)} " if sub_match else ""
+            lines.append(f"{prefix}{text}")
+            lines.append(f"https://www.reddit.com{key}")
+    if len(lines) < 2 or sum(len(line) for line in lines) < 120:
+        return None
+    return _html_doc(title, url, [("Results", lines[:100])])
+
+
 def _reddit_sub_from_page(html):
     match = re.search(r'subreddit-prefixed-name="r/([^"]+)"', html or "", flags=re.I)
     return match.group(1) if match else ""
+
+
+def _reddit_shell_canonical(html):
+    match = re.search(r'id="canonical-url-updater" value="([^"]+)"', html or "")
+    if not match:
+        return ""
+    value = html_lib.unescape(match.group(1)).strip()
+    parsed = urlparse(value)
+    host = (parsed.hostname or "").lower()
+    if host not in ("reddit.com", "www.reddit.com", "old.reddit.com", "new.reddit.com", "sh.reddit.com", "embed.reddit.com"):
+        return ""
+    return urlunparse(("https", "www.reddit.com", parsed.path, parsed.params, parsed.query, parsed.fragment))
 
 
 def _reddit_body(value):
@@ -1835,6 +1949,11 @@ def _reddit_listing_to_html(soup, url):
             if part
         )
         lines.append(f"{title} ({meta})" if meta else title)
+        permalink = _clean_line(post.get("permalink") or "")
+        if permalink:
+            if not permalink.startswith("http"):
+                permalink = f"https://www.reddit.com{permalink}"
+            lines.append(permalink)
 
     if len(lines) < 2 or sum(len(line) for line in lines) < 120:
         return None
@@ -2474,6 +2593,19 @@ def _cookie_dict(cookies):
 
 
 _reddit_lock = None
+_reddit_solved_at = 0.0
+_reddit_locks_by_loop = {}
+
+
+def _reddit_solve_lock():
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    entry = _reddit_locks_by_loop.get(key)
+    if entry is not None and entry[0]() is loop:
+        return entry[1]
+    lock = asyncio.Lock()
+    _reddit_locks_by_loop[key] = (weakref.ref(loop), lock)
+    return lock
 
 
 async def _solve_reddit_js_challenge(session, url, timeout=10.0):
@@ -2485,11 +2617,32 @@ async def _solve_reddit_js_challenge(session, url, timeout=10.0):
         async with AsyncSession(impersonate="chrome120", timeout=timeout) as s:
             return await _solve_reddit_js_challenge(s, url, timeout=timeout)
 
-    clean_url = url
-    if clean_url.endswith(".json"):
-        clean_url = clean_url[:-5]
-    if not clean_url.endswith("/"):
-        clean_url += "/"
+    parsed_target = urlparse(url)
+    target_host = (parsed_target.hostname or "").lower()
+    target_path = parsed_target.path.rstrip("/").lower()
+    if target_host in (
+        "reddit.com",
+        "www.reddit.com",
+        "old.reddit.com",
+        "new.reddit.com",
+        "sh.reddit.com",
+        "embed.reddit.com",
+    ) and target_path not in ("", "/search"):
+        parsed_target = urlparse("https://www.reddit.com/")
+
+    clean_path = parsed_target.path
+    if clean_path.endswith(".json"):
+        clean_path = clean_path[:-5]
+    if not clean_path.endswith("/"):
+        clean_path += "/"
+    clean_url = urlunparse((
+        parsed_target.scheme or "https",
+        parsed_target.netloc or "www.reddit.com",
+        clean_path,
+        "",
+        "",
+        "",
+    ))
 
     headers = {
         "User-Agent": CHROME120_MAC_UA,
@@ -2502,19 +2655,19 @@ async def _solve_reddit_js_challenge(session, url, timeout=10.0):
         if "js_challenge" not in html:
             cookies = []
             for k, v in session.cookies.items():
-                cookies.append({"name": k, "value": v, "domain": ".reddit.com", "path": "/"})
+                cookies.append({"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400})
             return cookies or None
 
         soup = BeautifulSoup(html, "lxml")
         form = soup.find("form")
         script = soup.find("script")
         if not form or not script or not script.string:
-            cookies = [{"name": k, "value": v, "domain": ".reddit.com", "path": "/"} for k, v in session.cookies.items()]
+            cookies = [{"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400} for k, v in session.cookies.items()]
             return cookies or None
 
         m = re.search(r'\("([a-f0-9]+)"\)', script.string)
         if not m:
-            cookies = [{"name": k, "value": v, "domain": ".reddit.com", "path": "/"} for k, v in session.cookies.items()]
+            cookies = [{"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400} for k, v in session.cookies.items()]
             return cookies or None
         token = m.group(1)
 
@@ -2533,19 +2686,121 @@ async def _solve_reddit_js_challenge(session, url, timeout=10.0):
         await safe_get(session, target_url, params=params, headers={**headers, "Referer": clean_url})
         cookies = []
         for k, v in session.cookies.items():
-            cookies.append({"name": k, "value": v, "domain": ".reddit.com", "path": "/"})
+            cookies.append({"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400})
         return cookies or None
     except Exception:
         return None
 
 
+async def _reddit_fetch_search(target, timeout=15.0, cookies=None, memory=None):
+    global _reddit_solved_at
+    started = time.time()
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.reddit.com/",
+        "User-Agent": CHROME120_MAC_UA,
+    }
+    seed = {}
+    if memory is not None:
+        for cookie in memory.get_valid_cookies("https://www.reddit.com/"):
+            if isinstance(cookie, dict) and cookie.get("name"):
+                seed[cookie.get("name")] = cookie.get("value", "")
+    if isinstance(cookies, dict):
+        seed.update(cookies)
+    else:
+        seed.update(_cookie_dict(cookies))
+    seen_at = _reddit_solved_at
+    status_code = 0
+    body = ""
+    try:
+        async with AsyncSession(impersonate="chrome120", timeout=timeout) as session:
+            for name, value in seed.items():
+                session.cookies.set(name, value, domain=".reddit.com")
+            page = await safe_get(session, target, headers=headers)
+            status_code = page.status_code
+            body = page.text or ""
+            lower = body.lower()
+            needs_solve = (
+                status_code == 403
+                or "prove your humanity" in lower
+                or "you've been blocked by network security" in lower
+                or ("js_challenge" in body and len(body) < 30000)
+            )
+            if needs_solve:
+                solved_dict = {}
+                async with _reddit_solve_lock():
+                    if memory is not None and _reddit_solved_at > seen_at:
+                        solved_dict = _cookie_dict(memory.get_valid_cookies("https://www.reddit.com/"))
+                    if not (solved_dict.get("token_v2") and solved_dict.get("loid")):
+                        solved = await _solve_reddit_js_challenge(
+                            None,
+                            "https://www.reddit.com/",
+                            timeout=min(timeout, 10.0),
+                        )
+                        solved_dict = _cookie_dict(solved)
+                        if memory is not None and solved_dict.get("token_v2") and solved_dict.get("loid"):
+                            await memory.save_cookies("https://www.reddit.com", solved)
+                            _reddit_solved_at = time.time()
+                if solved_dict.get("token_v2") and solved_dict.get("loid"):
+                    async with AsyncSession(impersonate="chrome120", timeout=timeout) as fresh_session:
+                        for name, value in solved_dict.items():
+                            fresh_session.cookies.set(name, value, domain=".reddit.com")
+                        page = await safe_get(fresh_session, target, headers=headers)
+                        status_code = page.status_code
+                        body = page.text or ""
+                        lower = body.lower()
+            if "prove your humanity" in lower or "you've been blocked by network security" in lower:
+                return SourceResult(
+                    False,
+                    html=body,
+                    status_code=status_code,
+                    reason="Reddit search source path got bot challenge",
+                    response_time=time.time() - started,
+                    final_url=target,
+                )
+            soup = BeautifulSoup(_reddit_unwrap_templates(body), "html.parser")
+            html = _reddit_search_to_html(soup, target)
+            if not html:
+                return SourceResult(
+                    False,
+                    html=body,
+                    status_code=status_code,
+                    reason="Reddit search source path could not extract readable content",
+                    response_time=time.time() - started,
+                    final_url=target,
+                )
+            return SourceResult(
+                True,
+                html=html,
+                status_code=status_code,
+                reason="Reddit search source path",
+                response_time=time.time() - started,
+                final_url=target,
+            )
+    except Exception as exc:
+        return SourceResult(
+            False,
+            status_code=status_code,
+            reason=f"Reddit search source path failed: {type(exc).__name__}",
+            response_time=time.time() - started,
+            final_url=target,
+        )
+
+
 async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
     started_all = time.time()
     results = [None] * len(urls)
+    urls = [reddit_canonical_url(url) for url in urls]
     seed_cookie_list = list(cookies or [])
     seed_cookies = _cookie_dict(cookies)
     by_host = {}
+    search_items = []
     for idx, url in enumerate(urls):
+        search_target = reddit_search_target(url)
+        if search_target:
+            search_items.append((idx, url, search_target))
+            continue
         api_url = reddit_json_url(url)
         if not api_url:
             results[idx] = SourceResult(
@@ -2558,6 +2813,23 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
             continue
         host = urlparse(api_url).netloc.lower()
         by_host.setdefault(host, []).append((idx, url, api_url))
+
+    if search_items:
+        search_sem = asyncio.Semaphore(4)
+
+        async def one_search(item):
+            idx, _, target = item
+            async with search_sem:
+                result = await _reddit_fetch_search(
+                    target,
+                    timeout=timeout,
+                    cookies=seed_cookies,
+                    memory=memory,
+                )
+                return idx, result
+
+        for idx, result in await asyncio.gather(*(one_search(item) for item in search_items)):
+            results[idx] = result
 
     headers = {
         "Accept": "application/json,text/plain,*/*",
@@ -2657,6 +2929,18 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
             page = await safe_get(session, original_url, headers=html_headers)
             status_code = page.status_code
             page_body = page.text or ""
+            if "<shreddit-post" not in page_body and "<shreddit-comment" not in page_body:
+                shell_canonical = _reddit_shell_canonical(page_body)
+                if shell_canonical and shell_canonical.rstrip("/") != original_url.rstrip("/"):
+                    try:
+                        retry = await safe_get(session, shell_canonical, headers=html_headers)
+                        retry_body = retry.text or ""
+                        if "<shreddit-post" in retry_body or "<shreddit-comment" in retry_body:
+                            page = retry
+                            status_code = retry.status_code
+                            page_body = retry_body
+                    except Exception:
+                        pass
             comment_url = reddit_comments_url(original_url)
             if not comment_url:
                 page_sub = _reddit_sub_from_page(page_body)
@@ -2681,7 +2965,11 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
             if not body:
                 continue
             lower = body.lower()
-            if "you've been blocked by network security" in lower or "prove your humanity" in lower:
+            if (
+                "you've been blocked by network security" in lower
+                or "prove your humanity" in lower
+                or ("js_challenge" in body and len(body) < 30000)
+            ):
                 challenged += 1
                 continue
             parts.append(body)
@@ -2721,7 +3009,7 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
             final_url=original_url,
         )
 
-    async def run_html_items(items, request_timeout=None):
+    async def run_html_items(items, request_timeout=None, auth_cookies=None):
         if not items:
             return []
         async with AsyncSession(
@@ -2729,8 +3017,56 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
             timeout=request_timeout or timeout,
             max_clients=min(10, max(1, len(items))),
         ) as session:
+            if auth_cookies:
+                html_seed = dict(auth_cookies)
+            else:
+                html_seed = dict(seed_cookies)
+                if memory is not None:
+                    for cookie in memory.get_valid_cookies("https://www.reddit.com/"):
+                        if isinstance(cookie, dict) and cookie.get("name"):
+                            html_seed.setdefault(cookie.get("name"), cookie.get("value", ""))
+            session_cookies = getattr(session, "cookies", None)
+            authed = bool(html_seed.get("token_v2") and html_seed.get("loid"))
+            if authed and session_cookies is not None:
+                for name, value in html_seed.items():
+                    session_cookies.set(name, value, domain=".reddit.com")
+            elif not authed:
+                try:
+                    if session_cookies is not None:
+                        session_cookies.clear()
+                    solved = await _solve_reddit_js_challenge(
+                        session,
+                        "https://www.reddit.com/",
+                        timeout=min(timeout or 10.0, 8.0),
+                    )
+                    solved_dict = _cookie_dict(solved)
+                    if memory is not None and solved_dict.get("token_v2") and solved_dict.get("loid"):
+                        await memory.save_cookies("https://www.reddit.com", solved)
+                except Exception:
+                    pass
             try:
-                await safe_get(session, "https://www.reddit.com/r/", headers=html_headers)
+                probe = await safe_get(session, "https://www.reddit.com/r/", headers=html_headers)
+                probe_body = probe.text or ""
+                probe_lower = probe_body.lower()
+                if (
+                    authed
+                    and session_cookies is not None
+                    and (
+                        probe.status_code == 403
+                        or "prove your humanity" in probe_lower
+                        or "you've been blocked by network security" in probe_lower
+                        or ("js_challenge" in probe_body and len(probe_body) < 30000)
+                    )
+                ):
+                    session_cookies.clear()
+                    solved = await _solve_reddit_js_challenge(
+                        session,
+                        "https://www.reddit.com/",
+                        timeout=min(timeout or 10.0, 8.0),
+                    )
+                    solved_dict = _cookie_dict(solved)
+                    if memory is not None and solved_dict.get("token_v2") and solved_dict.get("loid"):
+                        await memory.save_cookies("https://www.reddit.com", solved)
             except Exception:
                 pass
 
@@ -2807,21 +3143,28 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
     if by_host:
         try:
             for host, b_items in list(by_host.items()):
-                sample_url = next((u for _, u, api in b_items if u != api), b_items[0][1])
-                js_cookies = await _solve_reddit_js_challenge(None, sample_url, timeout=min(timeout or 10.0, 10.0))
-                if js_cookies:
-                    js_cookie_dict = _cookie_dict(js_cookies)
-                    if memory is not None:
-                        await memory.save_cookies("https://www.reddit.com", js_cookies)
-                    resolved = []
-                    for item, res in await run_json_items(b_items, js_cookie_dict, cookie_list=js_cookies, request_timeout=min(timeout or 5.0, 5.0)):
-                        idx, _, _ = item
+                js_cookies = await _solve_reddit_js_challenge(None, "https://www.reddit.com/", timeout=min(timeout or 10.0, 10.0))
+                if not js_cookies:
+                    continue
+                js_cookie_dict = _cookie_dict(js_cookies)
+                if memory is not None and js_cookie_dict.get("token_v2") and js_cookie_dict.get("loid"):
+                    await memory.save_cookies("https://www.reddit.com", js_cookies)
+                resolved = []
+                for item, res in await run_html_items(b_items, auth_cookies=js_cookie_dict):
+                    idx, _, _ = item
+                    if res.success:
                         results[idx] = res
-                        if not retryable_reddit_result(res):
+                        resolved.append(item)
+                remaining = [item for item in b_items if item not in resolved]
+                if remaining:
+                    for item, res in await run_json_items(remaining, js_cookie_dict, cookie_list=js_cookies, request_timeout=min(timeout or 5.0, 5.0)):
+                        idx, _, _ = item
+                        if res.success or not retryable_reddit_result(res):
+                            results[idx] = res
                             resolved.append(item)
-                    by_host[host] = [item for item in b_items if item not in resolved]
-                    if not by_host[host]:
-                        del by_host[host]
+                by_host[host] = [item for item in b_items if item not in resolved]
+                if not by_host[host]:
+                    del by_host[host]
         except Exception:
             pass
 
@@ -3628,7 +3971,7 @@ async def scrape_flipkart(url, timeout=15.0):
 
 
 async def scrape_reddit(url, timeout=25.0, cookies=None, memory=None):
-    if not reddit_json_url(url):
+    if not reddit_json_url(url) and not reddit_search_target(url):
         return None
     return (await scrape_reddit_bulk([url], timeout=min(timeout, 15.0), cookies=cookies, memory=memory))[0]
 
