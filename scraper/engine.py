@@ -313,6 +313,18 @@ def _known_false_positive_diagnostics(html="", text="", reason="", url=""):
         if quora_graphql_error:
             diagnostics.append("false_positive:quora_graphql_error")
 
+    if ("reddit." in host or host == "reddit.com"):
+        html_l = html.lower()
+        if (
+            "prove your humanity" in haystack
+            or (
+                "skip to main content" in haystack
+                and ("open navigation" in haystack or "log in to reddit" in haystack)
+                and not re.search(r"<shreddit-(?:post|comment)(?=[\s>])", html_l)
+            )
+        ):
+            diagnostics.append("false_positive:reddit_nav_shell")
+
     url_l = (url or "").lower()
     if (
         url_l.startswith("chrome-error://")
@@ -1077,6 +1089,7 @@ class ScraperEngine:
                 source_kwargs["memory"] = self.memory
             if "allow_browser" in source_parameters:
                 source_kwargs["allow_browser"] = allow_browser
+            source_errored = False
             try:
                 res = await self._source_call(
                     source,
@@ -1086,6 +1099,7 @@ class ScraperEngine:
                     **source_kwargs,
                 )
             except Exception as exc:
+                source_errored = True
                 layer = f"source_{source}"
                 failed = QuickResult(
                     success=False,
@@ -1106,12 +1120,36 @@ class ScraperEngine:
                     if getattr(res, "cookies", None):
                         await self.memory.save_cookies(url, res.cookies)
                     return self._pack_result(url, res.html, layer, start, attempts, res=res)
-                
+
                 if source == "linkedin":
                     # Strict Fast-Path Enforcement: Do not try Playwright or other layers for LinkedIn if the fast-path fails
                     return self._pack_result(url, res.html if res else None, layer, start, attempts, res=res)
-                
+
+                if source == "reddit":
+                    diag = _summarize_attempts(attempts, getattr(res, "html", None))
+                    packed = self._pack_best_capture(
+                        url,
+                        captures,
+                        start,
+                        attempts,
+                        diag,
+                        fallback_layer=layer,
+                    )
+                    packed.ok = False
+                    if not packed.status_code and getattr(res, "status_code", 0):
+                        packed.status_code = res.status_code
+                    packed.err = getattr(res, "reason", None) or packed.err or "Reddit source path failed"
+                    if packed.best_attempt:
+                        packed.best_attempt["retry_recommended"] = True
+                    return packed
+
                 html = res.html or html
+            elif source == "reddit" and source_errored:
+                layer = f"source_{source}"
+                diag = _summarize_attempts(attempts, html)
+                packed = self._pack_best_capture(url, captures, start, attempts, diag, fallback_layer=layer)
+                packed.ok = False
+                return packed
 
         if time.time() >= deadline - _BUDGET_STOP_FLOOR:
             return self._budget_stop(url, start, attempts, captures, html)

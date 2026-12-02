@@ -1675,7 +1675,10 @@ def reddit_search_target(url):
     if path != "/search" and not path.endswith("/search"):
         return None
     params = parse_qs(parsed.query)
-    query = (params.get("q") or [""])[0].strip()
+    raw_query = (params.get("q") or [""])[0].strip()
+    if not raw_query:
+        return "https://www.reddit.com/search/"
+    query = raw_query
     sub_match = re.search(r"/r/([^/]+)/", parsed.path, flags=re.I)
     if sub_match and "subreddit:" not in query.lower():
         query = f"subreddit:{sub_match.group(1)} {query}".strip()
@@ -1746,6 +1749,59 @@ def _reddit_search_to_html(soup, url):
 def _reddit_sub_from_page(html):
     match = re.search(r'subreddit-prefixed-name="r/([^"]+)"', html or "", flags=re.I)
     return match.group(1) if match else ""
+
+
+def _reddit_sub_from_url(url):
+    match = re.search(r"/r/([^/]+)/", urlparse(url or "").path, flags=re.I)
+    return match.group(1) if match else ""
+
+
+def _reddit_post_id(url):
+    match = re.search(r"/comments/([a-z0-9]+)", urlparse(url or "").path, flags=re.I)
+    return match.group(1).lower() if match else ""
+
+
+def _reddit_has_tag(html, tag):
+    return bool(re.search(rf"<{tag}(?=[\s>])", html or "", flags=re.I))
+
+
+def _reddit_is_challenge_response(status_code, body):
+    text = body or ""
+    lower = text.lower()
+    return (
+        status_code in (403, 429)
+        or "you've been blocked by network security" in lower
+        or "prove your humanity" in lower
+        or ("js_challenge" in text and len(text) < 30000)
+    )
+
+
+def _reddit_crosspost_target(html, current_url):
+    if not html:
+        return None
+    soup = BeautifulSoup(_reddit_unwrap_templates(html), "html.parser")
+    post = soup.find("shreddit-post")
+    if not post:
+        return None
+    content_href = _clean_line(post.get("content-href") or "")
+    if not content_href:
+        return None
+    target = urljoin("https://www.reddit.com/", content_href)
+    parsed = urlparse(target)
+    host = (parsed.hostname or "").lower()
+    if host not in (
+        "reddit.com",
+        "www.reddit.com",
+        "old.reddit.com",
+        "new.reddit.com",
+        "sh.reddit.com",
+        "embed.reddit.com",
+    ):
+        return None
+    target_id = _reddit_post_id(target)
+    if not target_id or target_id == _reddit_post_id(current_url):
+        return None
+    return urlunparse(("https", "www.reddit.com", parsed.path, "", parsed.query, ""))
 
 
 def _reddit_shell_canonical(html):
@@ -2595,17 +2651,87 @@ def _cookie_dict(cookies):
 _reddit_lock = None
 _reddit_solved_at = 0.0
 _reddit_locks_by_loop = {}
+_reddit_semaphores_by_loop = {}
+
+
+def _loop_scoped(table, factory):
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    entry = table.get(key)
+    if entry is not None and entry[0]() is loop:
+        return entry[1]
+    value = factory()
+    table[key] = (weakref.ref(loop), value)
+    return value
 
 
 def _reddit_solve_lock():
-    loop = asyncio.get_running_loop()
-    key = id(loop)
-    entry = _reddit_locks_by_loop.get(key)
-    if entry is not None and entry[0]() is loop:
-        return entry[1]
-    lock = asyncio.Lock()
-    _reddit_locks_by_loop[key] = (weakref.ref(loop), lock)
-    return lock
+    return _loop_scoped(_reddit_locks_by_loop, asyncio.Lock)
+
+
+def _reddit_fetch_semaphore():
+    return _loop_scoped(_reddit_semaphores_by_loop, lambda: asyncio.Semaphore(2))
+
+
+async def _reddit_get(session, url, **kwargs):
+    async with _reddit_fetch_semaphore():
+        return await safe_get(session, url, **kwargs)
+
+
+def _merge_reddit_seed_cookies(seed_cookies=None, memory=None, auth_cookies=None):
+    """Merge caller seed cookies with valid www.reddit.com SiteMemory cookies."""
+    if auth_cookies:
+        return dict(_cookie_dict(auth_cookies) if not isinstance(auth_cookies, dict) else auth_cookies)
+    merged = dict(_cookie_dict(seed_cookies) if not isinstance(seed_cookies, dict) else seed_cookies)
+    if memory is not None:
+        mem_dict = _cookie_dict(memory.get_valid_cookies("https://www.reddit.com/"))
+        if mem_dict.get("token_v2") and mem_dict.get("loid"):
+            merged.update(mem_dict)
+        else:
+            for name, value in mem_dict.items():
+                merged.setdefault(name, value)
+    return merged
+
+
+def _apply_reddit_session_cookies(session, cookie_map):
+    session_cookies = getattr(session, "cookies", None)
+    if session_cookies is None:
+        return
+    for name, value in (cookie_map or {}).items():
+        session_cookies.set(name, value, domain=".reddit.com")
+
+
+async def _ensure_reddit_cookies(memory=None, timeout=10.0, seen_at=None, force_refresh=False):
+    """Double-checked single-flight Reddit cookie solver backed by _reddit_solve_lock."""
+    global _reddit_solved_at
+    if not force_refresh and memory is not None:
+        existing_list = memory.get_valid_cookies("https://www.reddit.com/")
+        existing_dict = _cookie_dict(existing_list)
+        if existing_dict.get("token_v2") and existing_dict.get("loid"):
+            return existing_dict, list(existing_list)
+
+    async with _reddit_solve_lock():
+        if memory is not None:
+            mem_list = memory.get_valid_cookies("https://www.reddit.com/")
+            mem_dict = _cookie_dict(mem_list)
+            if (
+                (not force_refresh or _reddit_solved_at > (seen_at or 0.0))
+                and mem_dict.get("token_v2")
+                and mem_dict.get("loid")
+            ):
+                return mem_dict, list(mem_list)
+
+        solved = await _solve_reddit_js_challenge(
+            None,
+            "https://www.reddit.com/",
+            timeout=min(timeout or 10.0, 10.0),
+        )
+        solved_dict = _cookie_dict(solved)
+        if solved_dict.get("token_v2") and solved_dict.get("loid"):
+            if memory is not None:
+                await memory.save_cookies("https://www.reddit.com", solved)
+            _reddit_solved_at = time.time()
+        return solved_dict, list(solved or [])
 
 
 async def _solve_reddit_js_challenge(session, url, timeout=10.0):
@@ -2653,21 +2779,31 @@ async def _solve_reddit_js_challenge(session, url, timeout=10.0):
         resp = await safe_get(session, clean_url, headers=headers)
         html = resp.text or ""
         if "js_challenge" not in html:
-            cookies = []
-            for k, v in session.cookies.items():
-                cookies.append({"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400})
+            raw_cookies = getattr(session, "cookies", None)
+            cookies = [
+                {"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400}
+                for k, v in (raw_cookies.items() if raw_cookies is not None else ())
+            ]
             return cookies or None
 
         soup = BeautifulSoup(html, "lxml")
         form = soup.find("form")
         script = soup.find("script")
         if not form or not script or not script.string:
-            cookies = [{"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400} for k, v in session.cookies.items()]
+            raw_cookies = getattr(session, "cookies", None)
+            cookies = [
+                {"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400}
+                for k, v in (raw_cookies.items() if raw_cookies is not None else ())
+            ]
             return cookies or None
 
         m = re.search(r'\("([a-f0-9]+)"\)', script.string)
         if not m:
-            cookies = [{"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400} for k, v in session.cookies.items()]
+            raw_cookies = getattr(session, "cookies", None)
+            cookies = [
+                {"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400}
+                for k, v in (raw_cookies.items() if raw_cookies is not None else ())
+            ]
             return cookies or None
         token = m.group(1)
 
@@ -2684,100 +2820,99 @@ async def _solve_reddit_js_challenge(session, url, timeout=10.0):
         }
 
         await safe_get(session, target_url, params=params, headers={**headers, "Referer": clean_url})
-        cookies = []
-        for k, v in session.cookies.items():
-            cookies.append({"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400})
+        raw_cookies = getattr(session, "cookies", None)
+        cookies = [
+            {"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400}
+            for k, v in (raw_cookies.items() if raw_cookies is not None else ())
+        ]
         return cookies or None
     except Exception:
         return None
 
 
 async def _reddit_fetch_search(target, timeout=15.0, cookies=None, memory=None):
-    global _reddit_solved_at
     started = time.time()
+    raw_query = (parse_qs(urlparse(target).query).get("q") or [""])[0].strip()
+    if not raw_query:
+        return SourceResult(
+            False,
+            status_code=400,
+            reason="Reddit search source path requires non-empty query",
+            response_time=time.time() - started,
+            final_url=target,
+        )
+
     headers = {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": "https://www.reddit.com/",
         "User-Agent": CHROME120_MAC_UA,
     }
-    seed = {}
-    if memory is not None:
-        for cookie in memory.get_valid_cookies("https://www.reddit.com/"):
-            if isinstance(cookie, dict) and cookie.get("name"):
-                seed[cookie.get("name")] = cookie.get("value", "")
-    if isinstance(cookies, dict):
-        seed.update(cookies)
-    else:
-        seed.update(_cookie_dict(cookies))
     seen_at = _reddit_solved_at
+    seed = _merge_reddit_seed_cookies(seed_cookies=cookies, memory=memory)
+    if not (seed.get("token_v2") and seed.get("loid")):
+        solved_dict, _ = await _ensure_reddit_cookies(
+            memory=memory,
+            timeout=min(timeout, 10.0),
+            seen_at=seen_at,
+            force_refresh=False,
+        )
+        if solved_dict:
+            seed.update(solved_dict)
+            seen_at = _reddit_solved_at
+
     status_code = 0
     body = ""
     try:
         async with AsyncSession(impersonate="chrome120", timeout=timeout) as session:
-            for name, value in seed.items():
-                session.cookies.set(name, value, domain=".reddit.com")
-            page = await safe_get(session, target, headers=headers)
+            _apply_reddit_session_cookies(session, seed)
+            page = await _reddit_get(session, target, headers=headers)
             status_code = page.status_code
             body = page.text or ""
-            lower = body.lower()
-            needs_solve = (
-                status_code == 403
-                or "prove your humanity" in lower
-                or "you've been blocked by network security" in lower
-                or ("js_challenge" in body and len(body) < 30000)
+
+        if _reddit_is_challenge_response(status_code, body):
+            solved_dict, _ = await _ensure_reddit_cookies(
+                memory=memory,
+                timeout=min(timeout, 10.0),
+                seen_at=seen_at,
+                force_refresh=True,
             )
-            if needs_solve:
-                solved_dict = {}
-                async with _reddit_solve_lock():
-                    if memory is not None and _reddit_solved_at > seen_at:
-                        solved_dict = _cookie_dict(memory.get_valid_cookies("https://www.reddit.com/"))
-                    if not (solved_dict.get("token_v2") and solved_dict.get("loid")):
-                        solved = await _solve_reddit_js_challenge(
-                            None,
-                            "https://www.reddit.com/",
-                            timeout=min(timeout, 10.0),
-                        )
-                        solved_dict = _cookie_dict(solved)
-                        if memory is not None and solved_dict.get("token_v2") and solved_dict.get("loid"):
-                            await memory.save_cookies("https://www.reddit.com", solved)
-                            _reddit_solved_at = time.time()
-                if solved_dict.get("token_v2") and solved_dict.get("loid"):
-                    async with AsyncSession(impersonate="chrome120", timeout=timeout) as fresh_session:
-                        for name, value in solved_dict.items():
-                            fresh_session.cookies.set(name, value, domain=".reddit.com")
-                        page = await safe_get(fresh_session, target, headers=headers)
-                        status_code = page.status_code
-                        body = page.text or ""
-                        lower = body.lower()
-            if "prove your humanity" in lower or "you've been blocked by network security" in lower:
-                return SourceResult(
-                    False,
-                    html=body,
-                    status_code=status_code,
-                    reason="Reddit search source path got bot challenge",
-                    response_time=time.time() - started,
-                    final_url=target,
-                )
-            soup = BeautifulSoup(_reddit_unwrap_templates(body), "html.parser")
-            html = _reddit_search_to_html(soup, target)
-            if not html:
-                return SourceResult(
-                    False,
-                    html=body,
-                    status_code=status_code,
-                    reason="Reddit search source path could not extract readable content",
-                    response_time=time.time() - started,
-                    final_url=target,
-                )
+            if solved_dict.get("token_v2") and solved_dict.get("loid"):
+                async with AsyncSession(impersonate="chrome120", timeout=timeout) as fresh_session:
+                    _apply_reddit_session_cookies(fresh_session, solved_dict)
+                    page = await _reddit_get(fresh_session, target, headers=headers)
+                    status_code = page.status_code
+                    body = page.text or ""
+
+        lower = body.lower()
+        if _reddit_is_challenge_response(status_code, body):
             return SourceResult(
-                True,
-                html=html,
+                False,
+                html=body,
                 status_code=status_code,
-                reason="Reddit search source path",
+                reason="Reddit search source path got bot challenge",
                 response_time=time.time() - started,
                 final_url=target,
             )
+        soup = BeautifulSoup(_reddit_unwrap_templates(body), "html.parser")
+        html = _reddit_search_to_html(soup, target)
+        if not html:
+            return SourceResult(
+                False,
+                html=body,
+                status_code=status_code,
+                reason="Reddit search source path could not extract readable content",
+                response_time=time.time() - started,
+                final_url=target,
+            )
+        return SourceResult(
+            True,
+            html=html,
+            status_code=status_code,
+            reason="Reddit search source path",
+            response_time=time.time() - started,
+            final_url=target,
+        )
     except Exception as exc:
         return SourceResult(
             False,
@@ -2790,8 +2925,10 @@ async def _reddit_fetch_search(target, timeout=15.0, cookies=None, memory=None):
 
 async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
     started_all = time.time()
-    results = [None] * len(urls)
-    urls = [reddit_canonical_url(url) for url in urls]
+    raw_urls = list(urls)
+    results = [None] * len(raw_urls)
+    raw_url_by_idx = {idx: raw_url for idx, raw_url in enumerate(raw_urls)}
+    urls = [reddit_canonical_url(url) for url in raw_urls]
     seed_cookie_list = list(cookies or [])
     seed_cookies = _cookie_dict(cookies)
     by_host = {}
@@ -2815,18 +2952,15 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
         by_host.setdefault(host, []).append((idx, url, api_url))
 
     if search_items:
-        search_sem = asyncio.Semaphore(4)
-
         async def one_search(item):
             idx, _, target = item
-            async with search_sem:
-                result = await _reddit_fetch_search(
-                    target,
-                    timeout=timeout,
-                    cookies=seed_cookies,
-                    memory=memory,
-                )
-                return idx, result
+            result = await _reddit_fetch_search(
+                target,
+                timeout=timeout,
+                cookies=seed_cookies,
+                memory=memory,
+            )
+            return idx, result
 
         for idx, result in await asyncio.gather(*(one_search(item) for item in search_items)):
             results[idx] = result
@@ -2841,7 +2975,7 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
     async def read_json(session, idx, original_url, api_url, cookies, cookie_list=None):
         started = time.time()
         try:
-            response = await safe_get(
+            response = await _reddit_get(
                 session,
                 api_url,
                 headers=headers,
@@ -2920,84 +3054,140 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
         "User-Agent": CHROME120_MAC_UA,
     }
 
-    async def read_html(session, original_url):
+    async def read_html(session, original_url, raw_input_url=None):
         started = time.time()
         status_code = 0
         page_body = ""
         comments_body = ""
+        resolved_url = original_url
+        raw_page_url = raw_input_url or original_url
         try:
-            page = await safe_get(session, original_url, headers=html_headers)
+            page = await _reddit_get(session, original_url, headers=html_headers)
             status_code = page.status_code
             page_body = page.text or ""
-            if "<shreddit-post" not in page_body and "<shreddit-comment" not in page_body:
+            if getattr(page, "url", None):
+                raw_page_url = str(page.url)
+                resolved_url = reddit_canonical_url(raw_page_url)
+
+            if (
+                not _reddit_has_tag(page_body, "shreddit-post")
+                and not _reddit_has_tag(page_body, "shreddit-comment")
+                and status_code < 400
+            ):
                 shell_canonical = _reddit_shell_canonical(page_body)
-                if shell_canonical and shell_canonical.rstrip("/") != original_url.rstrip("/"):
+                if shell_canonical and shell_canonical.rstrip("/") != resolved_url.rstrip("/"):
                     try:
-                        retry = await safe_get(session, shell_canonical, headers=html_headers)
+                        retry = await _reddit_get(session, shell_canonical, headers=html_headers)
                         retry_body = retry.text or ""
-                        if "<shreddit-post" in retry_body or "<shreddit-comment" in retry_body:
+                        if _reddit_has_tag(retry_body, "shreddit-post") or _reddit_has_tag(retry_body, "shreddit-comment"):
                             page = retry
                             status_code = retry.status_code
                             page_body = retry_body
+                            if getattr(retry, "url", None):
+                                raw_page_url = str(retry.url)
+                                resolved_url = reddit_canonical_url(raw_page_url)
+                            else:
+                                raw_page_url = shell_canonical
+                                resolved_url = shell_canonical
                     except Exception:
                         pass
-            comment_url = reddit_comments_url(original_url)
+
+            if _reddit_is_challenge_response(status_code, page_body) or (
+                not _reddit_has_tag(page_body, "shreddit-post")
+                and not _reddit_has_tag(page_body, "shreddit-comment")
+            ):
+                return SourceResult(
+                    False,
+                    html=page_body,
+                    status_code=status_code,
+                    reason="Reddit HTML source path got bot challenge",
+                    response_time=time.time() - started,
+                    final_url=resolved_url,
+                )
+
+            comment_url = reddit_comments_url(resolved_url)
             if not comment_url:
-                page_sub = _reddit_sub_from_page(page_body)
+                page_sub = (
+                    _reddit_sub_from_page(page_body)
+                    or _reddit_sub_from_url(raw_page_url)
+                    or _reddit_sub_from_url(raw_input_url or "")
+                )
                 if page_sub:
-                    comment_url = reddit_comments_url(original_url, sub=page_sub)
+                    comment_url = reddit_comments_url(resolved_url, sub=page_sub)
+
+            comments_status = 0
+            comments_blocked = False
             if comment_url:
-                comments = await safe_get(session, comment_url, headers=html_headers)
-                status_code = status_code or comments.status_code
+                comments = await _reddit_get(session, comment_url, headers=html_headers)
+                comments_status = comments.status_code
                 comments_body = comments.text or ""
+                comments_blocked = _reddit_is_challenge_response(comments_status, comments_body)
         except Exception as exc:
             return SourceResult(
                 False,
                 status_code=0,
                 reason=f"Reddit HTML source path failed: {type(exc).__name__}",
                 response_time=time.time() - started,
-                final_url=original_url,
+                final_url=resolved_url,
             )
 
-        parts = []
-        challenged = 0
-        for body in (page_body, comments_body):
-            if not body:
-                continue
-            lower = body.lower()
-            if (
-                "you've been blocked by network security" in lower
-                or "prove your humanity" in lower
-                or ("js_challenge" in body and len(body) < 30000)
-            ):
-                challenged += 1
-                continue
-            parts.append(body)
-
-        if not parts:
+        has_inline_comments = _reddit_has_tag(page_body, "shreddit-comment")
+        has_fetched_comments = bool(comments_body) and not comments_blocked and _reddit_has_tag(comments_body, "shreddit-comment")
+        if comments_blocked and not (has_inline_comments or has_fetched_comments):
             return SourceResult(
                 False,
                 html=page_body or comments_body,
-                status_code=status_code,
+                status_code=(comments_status if comments_status >= 400 else status_code),
                 reason="Reddit HTML source path got bot challenge",
                 response_time=time.time() - started,
-                final_url=original_url,
+                final_url=resolved_url,
             )
 
+        parts = [page_body]
+        if comments_body and not comments_blocked:
+            parts.append(comments_body)
+
+        if not has_inline_comments and not has_fetched_comments and "/comments/" in urlparse(resolved_url).path.lower():
+            crosspost_url = _reddit_crosspost_target(page_body, resolved_url)
+            if crosspost_url:
+                try:
+                    target_canonical = reddit_canonical_url(crosspost_url)
+                    target_page = await _reddit_get(session, target_canonical, headers=html_headers)
+                    target_body = target_page.text or ""
+                    target_raw_url = str(getattr(target_page, "url", "") or "") or crosspost_url
+                    if not _reddit_is_challenge_response(target_page.status_code, target_body):
+                        target_comments_body = ""
+                        target_comments_url = reddit_comments_url(target_raw_url)
+                        if not target_comments_url:
+                            target_sub = (
+                                _reddit_sub_from_page(target_body)
+                                or _reddit_sub_from_url(target_raw_url)
+                                or _reddit_sub_from_url(crosspost_url)
+                            )
+                            if target_sub:
+                                target_comments_url = reddit_comments_url(target_canonical, sub=target_sub)
+                        if target_comments_url:
+                            target_comments = await _reddit_get(session, target_comments_url, headers=html_headers)
+                            tc_body = target_comments.text or ""
+                            if not _reddit_is_challenge_response(target_comments.status_code, tc_body):
+                                target_comments_body = tc_body
+                        if _reddit_has_tag(target_body, "shreddit-post-text-body") or _reddit_has_tag(target_body, "shreddit-comment"):
+                            parts.append(target_body)
+                        if target_comments_body and _reddit_has_tag(target_comments_body, "shreddit-comment"):
+                            parts.append(target_comments_body)
+                except Exception:
+                    pass
+
         combined = "".join(parts)
-        html = reddit_html_to_html(combined, original_url)
+        html = reddit_html_to_html(combined, resolved_url)
         if not html:
             return SourceResult(
                 False,
                 html=combined,
                 status_code=status_code,
-                reason=(
-                    "Reddit HTML source path got bot challenge"
-                    if challenged
-                    else "Reddit HTML source path could not extract readable content"
-                ),
+                reason="Reddit HTML source path could not extract readable content",
                 response_time=time.time() - started,
-                final_url=original_url,
+                final_url=resolved_url,
             )
 
         return SourceResult(
@@ -3006,87 +3196,84 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
             status_code=status_code,
             reason="Reddit HTML source path",
             response_time=time.time() - started,
-            final_url=original_url,
+            final_url=resolved_url,
         )
 
     async def run_html_items(items, request_timeout=None, auth_cookies=None):
         if not items:
-            return []
+            return [], {}
+
+        seen_at = _reddit_solved_at
+        html_seed = _merge_reddit_seed_cookies(
+            seed_cookies=seed_cookies,
+            memory=memory,
+            auth_cookies=auth_cookies,
+        )
+        authed = bool(html_seed.get("token_v2") and html_seed.get("loid"))
+        if not authed:
+            solved_dict, _ = await _ensure_reddit_cookies(
+                memory=memory,
+                timeout=min(timeout or 10.0, 8.0),
+                seen_at=seen_at,
+                force_refresh=False,
+            )
+            if solved_dict:
+                html_seed.update(solved_dict)
+                authed = bool(html_seed.get("token_v2") and html_seed.get("loid"))
+                seen_at = _reddit_solved_at
+
+        refreshed_auth = dict(html_seed) if authed else {}
+        session_timeout = request_timeout or timeout
+
         async with AsyncSession(
             impersonate="chrome120",
-            timeout=request_timeout or timeout,
+            timeout=session_timeout,
             max_clients=min(10, max(1, len(items))),
         ) as session:
-            if auth_cookies:
-                html_seed = dict(auth_cookies)
-            else:
-                html_seed = dict(seed_cookies)
-                if memory is not None:
-                    for cookie in memory.get_valid_cookies("https://www.reddit.com/"):
-                        if isinstance(cookie, dict) and cookie.get("name"):
-                            html_seed.setdefault(cookie.get("name"), cookie.get("value", ""))
-            session_cookies = getattr(session, "cookies", None)
-            authed = bool(html_seed.get("token_v2") and html_seed.get("loid"))
-            if authed and session_cookies is not None:
-                for name, value in html_seed.items():
-                    session_cookies.set(name, value, domain=".reddit.com")
-            elif not authed:
-                try:
-                    if session_cookies is not None:
-                        session_cookies.clear()
-                    solved = await _solve_reddit_js_challenge(
-                        session,
-                        "https://www.reddit.com/",
-                        timeout=min(timeout or 10.0, 8.0),
-                    )
-                    solved_dict = _cookie_dict(solved)
-                    if memory is not None and solved_dict.get("token_v2") and solved_dict.get("loid"):
-                        await memory.save_cookies("https://www.reddit.com", solved)
-                except Exception:
-                    pass
-            try:
-                probe = await safe_get(session, "https://www.reddit.com/r/", headers=html_headers)
-                probe_body = probe.text or ""
-                probe_lower = probe_body.lower()
-                if (
-                    authed
-                    and session_cookies is not None
-                    and (
-                        probe.status_code == 403
-                        or "prove your humanity" in probe_lower
-                        or "you've been blocked by network security" in probe_lower
-                        or ("js_challenge" in probe_body and len(probe_body) < 30000)
-                    )
-                ):
-                    session_cookies.clear()
-                    solved = await _solve_reddit_js_challenge(
-                        session,
-                        "https://www.reddit.com/",
-                        timeout=min(timeout or 10.0, 8.0),
-                    )
-                    solved_dict = _cookie_dict(solved)
-                    if memory is not None and solved_dict.get("token_v2") and solved_dict.get("loid"):
-                        await memory.save_cookies("https://www.reddit.com", solved)
-            except Exception:
-                pass
-
-            sem = asyncio.Semaphore(4)
+            if authed:
+                _apply_reddit_session_cookies(session, html_seed)
 
             async def one(item):
-                async with sem:
-                    result = await read_html(session, item[1])
-                    tries = 1
-                    while (
-                        not result.success
-                        and "bot challenge" in (result.reason or "")
-                        and tries < 3
-                    ):
-                        await asyncio.sleep(2.0)
-                        result = await read_html(session, item[1])
-                        tries += 1
-                    return item, result
+                idx, original_url, _ = item
+                raw_input_url = raw_url_by_idx.get(idx, original_url)
+                item_seen_at = _reddit_solved_at
+                result = await read_html(session, original_url, raw_input_url=raw_input_url)
+                should_retry = not result.success and (
+                    "bot challenge" in (result.reason or "").lower()
+                    or result.status_code in (403, 429)
+                )
+                if should_retry:
+                    fresh_dict, _ = await _ensure_reddit_cookies(
+                        memory=memory,
+                        timeout=min(timeout or 10.0, 10.0),
+                        seen_at=item_seen_at,
+                        force_refresh=True,
+                    )
+                    if fresh_dict:
+                        refreshed_auth.update(fresh_dict)
+                        try:
+                            async with AsyncSession(
+                                impersonate="chrome120",
+                                timeout=session_timeout,
+                                max_clients=2,
+                            ) as fresh_session:
+                                _apply_reddit_session_cookies(fresh_session, fresh_dict)
+                                result = await read_html(
+                                    fresh_session,
+                                    original_url,
+                                    raw_input_url=raw_input_url,
+                                )
+                        except Exception as exc:
+                            result = SourceResult(
+                                False,
+                                status_code=0,
+                                reason=f"Reddit HTML source path failed: {type(exc).__name__}",
+                                final_url=original_url,
+                            )
+                return item, result
 
-            return await asyncio.gather(*(one(item) for item in items))
+            pairs = await asyncio.gather(*(one(item) for item in items))
+            return pairs, refreshed_auth
 
     if seed_cookies:
         needs_warmup = {}
@@ -3128,10 +3315,14 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
         if not by_host:
             return results
 
+    solved_json_cookies = {}
     if by_host:
         needs_html = {}
         for host, items in by_host.items():
-            for item, result in await run_html_items(items):
+            pairs, refreshed_auth = await run_html_items(items)
+            if refreshed_auth:
+                solved_json_cookies.update(refreshed_auth)
+            for item, result in pairs:
                 idx, _, _ = item
                 results[idx] = result
                 if not result.success:
@@ -3143,25 +3334,26 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
     if by_host:
         try:
             for host, b_items in list(by_host.items()):
-                js_cookies = await _solve_reddit_js_challenge(None, "https://www.reddit.com/", timeout=min(timeout or 10.0, 10.0))
-                if not js_cookies:
+                if solved_json_cookies.get("token_v2") and solved_json_cookies.get("loid"):
+                    js_cookie_dict = dict(solved_json_cookies)
+                    js_cookies = [
+                        {"name": k, "value": v, "domain": ".reddit.com", "path": "/", "expires": time.time() + 7 * 86400}
+                        for k, v in js_cookie_dict.items()
+                    ]
+                else:
+                    js_cookie_dict, js_cookies = await _ensure_reddit_cookies(
+                        memory=memory,
+                        timeout=min(timeout or 10.0, 10.0),
+                        force_refresh=False,
+                    )
+                if not js_cookie_dict:
                     continue
-                js_cookie_dict = _cookie_dict(js_cookies)
-                if memory is not None and js_cookie_dict.get("token_v2") and js_cookie_dict.get("loid"):
-                    await memory.save_cookies("https://www.reddit.com", js_cookies)
                 resolved = []
-                for item, res in await run_html_items(b_items, auth_cookies=js_cookie_dict):
+                for item, res in await run_json_items(b_items, js_cookie_dict, cookie_list=js_cookies, request_timeout=min(timeout or 5.0, 5.0)):
                     idx, _, _ = item
-                    if res.success:
+                    if res.success or not retryable_reddit_result(res):
                         results[idx] = res
                         resolved.append(item)
-                remaining = [item for item in b_items if item not in resolved]
-                if remaining:
-                    for item, res in await run_json_items(remaining, js_cookie_dict, cookie_list=js_cookies, request_timeout=min(timeout or 5.0, 5.0)):
-                        idx, _, _ = item
-                        if res.success or not retryable_reddit_result(res):
-                            results[idx] = res
-                            resolved.append(item)
                 by_host[host] = [item for item in b_items if item not in resolved]
                 if not by_host[host]:
                     del by_host[host]
