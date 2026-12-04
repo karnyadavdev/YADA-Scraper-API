@@ -5,7 +5,6 @@ import pytest
 
 from scraper import engine as engine_mod
 from scraper import source_fast_paths as source_mod
-from scraper.http_scraping import QuickResult
 from scraper.site_memory import SiteMemory
 
 

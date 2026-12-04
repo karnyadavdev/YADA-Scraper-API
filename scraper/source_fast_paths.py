@@ -2884,7 +2884,6 @@ async def _reddit_fetch_search(target, timeout=15.0, cookies=None, memory=None):
                     status_code = page.status_code
                     body = page.text or ""
 
-        lower = body.lower()
         if _reddit_is_challenge_response(status_code, body):
             return SourceResult(
                 False,
