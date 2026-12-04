@@ -5,7 +5,12 @@ from __future__ import annotations
 import os
 from urllib.parse import urljoin, urlsplit
 
-from .proxy_config import proxy_timeout_bonus
+from .proxy_config import (
+    curl_proxies_for,
+    proxy_timeout_bonus,
+    proxy_timeout_bonus_for,
+    verify_for,
+)
 from .url_safety import normalize_public_url
 
 
@@ -35,7 +40,7 @@ def request_timeout_seconds() -> float:
     return max(1.0, min(value, 120.0))
 
 
-def resolve_request_timeout(session, declared=None) -> float:
+def resolve_request_timeout(session, declared=None, *, bonus=None) -> float:
     """Resolve the per-request timeout for one HTTP attempt.
 
     Priority:
@@ -44,10 +49,13 @@ def resolve_request_timeout(session, declared=None) -> float:
        session value can never undercut measured real-world fetch times.
     3. The global default from ``request_timeout_seconds()``.
 
-    The proxy bonus (0 when direct) is added in every branch so proxy
-    round-trip latency does not eat the budget.
+    The proxy bonus is added in every branch so proxy round-trip latency does
+    not eat the budget. ``bonus`` defaults to the global proxy timeout bonus;
+    callers on a per-domain proxy pool pass ``proxy_timeout_bonus_for(url)``
+    so direct (non-pool) requests add no bonus.
     """
-    bonus = proxy_timeout_bonus()
+    if bonus is None:
+        bonus = proxy_timeout_bonus()
     if declared is not None:
         try:
             return max(1.0, float(declared)) + bonus
@@ -143,11 +151,20 @@ async def safe_request(
     current_kwargs.pop("allow_redirects", None)
     current_kwargs.pop("max_redirects", None)
     current_kwargs.pop("stream", None)
-    current_kwargs["timeout"] = resolve_request_timeout(session, current_kwargs.get("timeout"))
+    current_kwargs.pop("proxies", None)
+    current_kwargs.pop("verify", None)
+    declared_timeout = current_kwargs.pop("timeout", None)
     limit = max_response_bytes() if response_limit is None else response_limit
     history = []
 
     for hop in range(max_redirects + 1):
+        current_kwargs["timeout"] = resolve_request_timeout(
+            session,
+            declared_timeout,
+            bonus=proxy_timeout_bonus_for(current_url),
+        )
+        current_kwargs["proxies"] = curl_proxies_for(current_url)
+        current_kwargs["verify"] = verify_for(current_url)
         response = await session.request(
             current_method,
             current_url,

@@ -320,7 +320,7 @@ def _known_false_positive_diagnostics(html="", text="", reason="", url=""):
             or (
                 "skip to main content" in haystack
                 and ("open navigation" in haystack or "log in to reddit" in haystack)
-                and not re.search(r"<shreddit-(?:post|comment)(?=[\s>])", html_l)
+                and not re.search(r"<shreddit-(?:post|comment|feed|profile-comment)(?=[\s>])", html_l)
             )
         ):
             diagnostics.append("false_positive:reddit_nav_shell")
@@ -374,8 +374,18 @@ def _diagnostics_for_capture(html=None, status_code=0, reason="", cookies=None, 
     ):
         diagnostics.append("human_verification_text_seen")
 
+    extracted_reddit_reasons = {
+        "reddit html source path",
+        "reddit search source path",
+        "reddit warmed json bulk source path",
+        "reddit page-context json fetch source path",
+    }
     login_markers = ("sign in", "log in", "login", "create account", "subscribe to continue")
-    if len(text) < 2000 and any(marker in short_text for marker in login_markers):
+    if (
+        not (status_code < 400 and reason_l in extracted_reddit_reasons)
+        and len(text) < 2000
+        and any(marker in short_text for marker in login_markers)
+    ):
         diagnostics.append("login_wall_possible")
 
     js_shell_markers = (

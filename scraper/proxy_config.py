@@ -20,10 +20,16 @@ __all__ = [
     "AsyncSession",
     "browser_proxy_options",
     "curl_proxies",
+    "curl_proxies_for",
+    "proxy_domains",
     "proxy_enabled",
     "proxy_insecure",
+    "proxy_matches",
     "proxy_timeout_bonus",
+    "proxy_timeout_bonus_for",
     "proxy_url",
+    "proxied",
+    "verify_for",
 ]
 
 
@@ -78,6 +84,67 @@ def curl_proxies() -> dict:
     return {"http": url, "https": url}
 
 
+def proxy_domains() -> list | None:
+    """Per-domain proxy pool from ``YADA_PROXY_DOMAINS``.
+
+    ``None`` when unset -> current global behavior (proxy everything).
+    Set to a comma-separated list -> only those domains are proxied; every
+    other site stays direct. Entries match a host exactly or as a suffix
+    (``reddit.com`` matches ``www.reddit.com``); ``*.d`` / ``d`` both work;
+    ``*`` or ``all`` proxies everything. Default pool to start: reddit
+    (``reddit.com,*.reddit.com,redd.it,*.redd.it`` + reddit.com subdomains).
+    """
+    raw = os.environ.get("YADA_PROXY_DOMAINS", "").strip()
+    if not raw:
+        return None
+    return [d.strip().lower().lstrip(".") for d in raw.split(",") if d.strip()]
+
+
+def _host(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def proxy_matches(url: str) -> bool:
+    """Whether ``url`` should go through the proxy under the current pool."""
+    domains = proxy_domains()
+    if domains is None:
+        return True
+    host = _host(url)
+    for entry in domains:
+        if entry in ("*", "all"):
+            return True
+        base = entry[2:] if entry.startswith("*.") else entry
+        if host == base or host.endswith("." + base):
+            return True
+    return False
+
+
+def proxied(url: str) -> bool:
+    """Whether proxying is on AND ``url`` is in the pool."""
+    return proxy_url() is not None and proxy_matches(url)
+
+
+def curl_proxies_for(url: str) -> dict:
+    """Per-request curl_cffi ``proxies=`` for ``url`` (``{}`` when direct)."""
+    url_value = proxy_url()
+    if not url_value or not proxied(url):
+        return {}
+    return {"http": url_value, "https": url_value}
+
+
+def verify_for(url: str) -> bool:
+    """TLS verification for ``url``; off only for proxied + insecure."""
+    return not (proxied(url) and proxy_insecure())
+
+
+def proxy_timeout_bonus_for(url: str) -> float:
+    """Timeout bonus applies only to requests actually proxied."""
+    return proxy_timeout_bonus() if proxied(url) else 0.0
+
+
 def browser_proxy_options() -> dict | None:
     """Playwright ``launch(proxy=...)`` payload (``None`` when proxying is off)."""
     url = proxy_url()
@@ -94,9 +161,15 @@ def browser_proxy_options() -> dict | None:
 
 
 def AsyncSession(*args, **kwargs):
-    """Drop-in replacement for ``curl_cffi.requests.AsyncSession`` with proxy wiring."""
+    """Drop-in replacement for ``curl_cffi.requests.AsyncSession`` with proxy wiring.
+
+    Unrestricted mode (no ``YADA_PROXY_DOMAINS``): proxy applied session-wide,
+    as before. Pool mode (``YADA_PROXY_DOMAINS`` set): session stays clean and
+    ``safe_request`` applies ``proxies``/``verify`` per request and per redirect
+    hop, so non-pool sites remain direct and keep TLS verification.
+    """
     proxies = curl_proxies()
-    if proxies:
+    if proxies and proxy_domains() is None:
         kwargs.setdefault("proxies", proxies)
         if proxy_insecure():
             kwargs.setdefault("verify", False)

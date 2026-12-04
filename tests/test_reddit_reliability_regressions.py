@@ -465,3 +465,174 @@ async def test_engine_preserves_400_on_queryless_reddit_search(monkeypatch, tmp_
     assert res.usable is False
     assert res.status_code == 400
     assert res.winning_layer == "source_reddit"
+
+
+def test_reddit_canonical_url_strips_json_on_listings_and_profiles():
+    assert (
+        source_mod.reddit_canonical_url("https://old.reddit.com/r/python/new.json?t=week")
+        == "https://www.reddit.com/r/python/new/?t=week"
+    )
+    assert (
+        source_mod.reddit_canonical_url("https://www.reddit.com/r/python.json")
+        == "https://www.reddit.com/r/python/"
+    )
+    assert (
+        source_mod.reddit_canonical_url("https://www.reddit.com/user/spez.json")
+        == "https://www.reddit.com/user/spez/"
+    )
+    assert (
+        source_mod.reddit_json_url("https://www.reddit.com/r/python/new.json")
+        == "https://www.reddit.com/r/python/new.json"
+    )
+
+
+@pytest.mark.asyncio
+async def test_subreddit_json_listing_falls_back_to_html_listing(monkeypatch):
+    seen_urls = []
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            self.cookies = _CookieJarStub()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    listing_html = (
+        '<shreddit-post post-title="FastAPI async best practices in production" subreddit-prefixed-name="r/python" author="dev1" permalink="/r/python/comments/101/fastapi/"></shreddit-post>'
+        '<shreddit-post post-title="Typing generics cleanly in Python 3.13 today" subreddit-prefixed-name="r/python" author="dev2" permalink="/r/python/comments/102/typing/"></shreddit-post>'
+    )
+
+    async def fake_safe_get(session, url, **kwargs):
+        seen_urls.append(url)
+        if url.endswith(".json"):
+            return SimpleNamespace(status_code=403, text="blocked", headers={"content-type": "text/html"}, url=url)
+        return SimpleNamespace(status_code=200, text=listing_html, headers={"content-type": "text/html"}, url=url)
+
+    monkeypatch.setattr(source_mod, "AsyncSession", FakeSession)
+    monkeypatch.setattr(source_mod, "safe_get", fake_safe_get)
+
+    res = await source_mod.scrape_reddit(
+        "https://www.reddit.com/r/python/new.json",
+        cookies=[{"name": "token_v2", "value": "tok"}, {"name": "loid", "value": "loid"}],
+    )
+
+    assert res.success is True
+    assert "https://www.reddit.com/r/python/new.json" in seen_urls
+    assert "https://www.reddit.com/r/python/new/" in seen_urls
+    assert "FastAPI async best practices" in res.html
+
+
+@pytest.mark.asyncio
+async def test_user_profile_parses_comments_and_bio_and_rejects_nav_shell(monkeypatch):
+    seen_urls = []
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            self.cookies = _CookieJarStub()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    spez_html = """
+    <html><body>
+      <shreddit-feed>
+        <h1>spez</h1>
+        <aside>
+          <p>Reddit CEO</p>
+          <p>941,466 post karma, 756,633 comment karma</p>
+          <p>Karma</p>
+          <p>4,083</p>
+          <p>Contributions</p>
+          <p>21 y Cake day: Jun 6, 2005</p>
+          <p>Reddit Age</p>
+        </aside>
+        <article aria-label="Reddit Q3 AMA">
+          <shreddit-profile-comment></shreddit-profile-comment>
+          <p>For people coming to Reddit every week, discovery matters.</p>
+          <a href="/r/RDDT/comments/abc/ama/">View comment</a>
+        </article>
+      </shreddit-feed>
+    </body></html>
+    """
+    bio_only_html = """
+    <html><body>
+      <shreddit-feed>
+        <h1>ss</h1>
+        <aside>
+          <p>u/SS_07070</p>
+          <p>lemmi treat your cavities</p>
+          <p>145 post karma, 70 comment karma</p>
+          <p>Karma</p>
+          <p>4 y Cake day: Mar 26, 2022</p>
+        </aside>
+      </shreddit-feed>
+    </body></html>
+    """
+    nav_shell = "<html><body>Skip to main content Open navigation Log in to Reddit</body></html>"
+
+    async def fake_safe_get(session, url, **kwargs):
+        seen_urls.append(url)
+        if url.endswith(".json"):
+            return SimpleNamespace(status_code=403, text="blocked", headers={"content-type": "text/html"}, url=url)
+        if "/user/spez/" in url:
+            return SimpleNamespace(status_code=200, text=spez_html, headers={"content-type": "text/html"}, url=url)
+        if "/u/SS_07070/" in url:
+            return SimpleNamespace(status_code=200, text=bio_only_html, headers={"content-type": "text/html"}, url=url)
+        return SimpleNamespace(status_code=200, text=nav_shell, headers={"content-type": "text/html"}, url=url)
+
+    async def no_solve(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(source_mod, "AsyncSession", FakeSession)
+    monkeypatch.setattr(source_mod, "safe_get", fake_safe_get)
+    monkeypatch.setattr(source_mod, "_solve_reddit_js_challenge", no_solve)
+
+    creds = [{"name": "token_v2", "value": "tok"}, {"name": "loid", "value": "loid"}]
+    results = await source_mod.scrape_reddit_bulk(
+        [
+            "https://www.reddit.com/user/spez/",
+            "https://www.reddit.com/u/SS_07070/",
+            "https://www.reddit.com/user/blocked_shell/",
+        ],
+        cookies=creds,
+    )
+
+    assert results[0].success is True
+    assert "Reddit CEO" in results[0].html
+    assert "Contributions: 4,083" in results[0].html
+    assert "discovery matters." in results[0].html
+
+    assert results[1].success is True
+    assert "lemmi treat your cavities" in results[1].html
+
+    assert results[2].success is False
+    assert "bot challenge" in results[2].reason.lower()
+
+    raw_profile_diags = engine_mod._diagnostics_for_capture(
+        html="<html><body>Skip to main content Open navigation <shreddit-feed>profile</shreddit-feed></body></html>",
+        status_code=200,
+        reason="OK",
+        url="https://www.reddit.com/user/spez/",
+    )
+    assert "false_positive:reddit_nav_shell" not in raw_profile_diags
+
+
+def test_extracted_reddit_doc_discussing_login_not_flagged_as_login_wall():
+    extracted = (
+        "<!doctype html><html><head><title>u/spez</title></head>"
+        "<body><h1>u/spez</h1><h2>Activity</h2>"
+        "<p>About that login screen (u/spez score 0)</p></body></html>"
+    )
+    diags = engine_mod._diagnostics_for_capture(
+        html=extracted,
+        status_code=200,
+        reason="Reddit HTML source path",
+        url="https://www.reddit.com/user/spez/submitted/",
+    )
+    assert "login_wall_possible" not in diags

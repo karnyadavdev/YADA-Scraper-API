@@ -1659,6 +1659,11 @@ def reddit_canonical_url(url):
         if parsed.query:
             out = f"{out}?{parsed.query}"
         return out
+    clean_path = re.sub(r"\.(?:json|rss)$", "", parsed.path, flags=re.I)
+    if clean_path != parsed.path:
+        if clean_path and not clean_path.endswith("/"):
+            clean_path += "/"
+        return urlunparse(("https", "www.reddit.com", clean_path, parsed.params, parsed.query, parsed.fragment))
     if host not in ("reddit.com", "www.reddit.com"):
         return urlunparse(("https", "www.reddit.com", parsed.path, parsed.params, parsed.query, parsed.fragment))
     return url
@@ -1763,6 +1768,22 @@ def _reddit_post_id(url):
 
 def _reddit_has_tag(html, tag):
     return bool(re.search(rf"<{tag}(?=[\s>])", html or "", flags=re.I))
+
+
+def _is_reddit_user_path(path):
+    path_l = (path or "").lower()
+    return bool(re.match(r"^/(?:u|user)/[^/]+", path_l)) and "/comments/" not in path_l
+
+
+def _reddit_has_rendered_shell(html, url):
+    if _reddit_has_tag(html, "shreddit-post") or _reddit_has_tag(html, "shreddit-comment"):
+        return True
+    if _is_reddit_user_path(urlparse(url or "").path):
+        return (
+            _reddit_has_tag(html, "shreddit-feed")
+            or _reddit_has_tag(html, "shreddit-profile-comment")
+        )
+    return False
 
 
 def _reddit_is_challenge_response(status_code, body):
@@ -1985,15 +2006,15 @@ def _reddit_unwrap_templates(html):
     return re.sub(r"</template>", "", html, flags=re.I)
 
 
-def _reddit_listing_to_html(soup, url):
+def _reddit_post_summary_lines(soup):
     lines = []
-    subreddit = ""
+    first_subreddit = ""
     for post in soup.find_all("shreddit-post"):
         title = _clean_line(post.get("post-title") or "")
         if not title:
             continue
-        if not subreddit:
-            subreddit = _clean_line(post.get("subreddit-prefixed-name") or "")
+        if not first_subreddit:
+            first_subreddit = _clean_line(post.get("subreddit-prefixed-name") or "")
         author = _clean_line(post.get("author") or "")
         score = _clean_line(post.get("score") or "")
         meta = " ".join(
@@ -2010,6 +2031,11 @@ def _reddit_listing_to_html(soup, url):
             if not permalink.startswith("http"):
                 permalink = f"https://www.reddit.com{permalink}"
             lines.append(permalink)
+    return lines, first_subreddit
+
+
+def _reddit_listing_to_html(soup, url):
+    lines, subreddit = _reddit_post_summary_lines(soup)
 
     if len(lines) < 2 or sum(len(line) for line in lines) < 120:
         return None
@@ -2018,6 +2044,92 @@ def _reddit_listing_to_html(soup, url):
         match = re.search(r"/r/([^/]+)/", urlparse(url).path, flags=re.I)
         subreddit = f"r/{match.group(1)}" if match else "reddit"
     return _html_doc(subreddit, url, [("Posts", lines[:200])])
+
+
+def _reddit_user_to_html(soup, url):
+    page_text = soup.get_text(" ", strip=True).lower()
+    if "nobody on reddit goes by that name" in page_text:
+        return None
+
+    path = urlparse(url).path
+    match = re.match(r"^/(?:u|user)/([^/]+)", path, flags=re.I)
+    username = match.group(1) if match else ""
+    handle = f"u/{username}" if username else ""
+    heading = soup.find("h1")
+    display_name = _clean_line(heading.get_text(" ", strip=True) if heading else "")
+    title = (
+        f"{display_name} ({handle})"
+        if display_name and handle and display_name.lower() != username.lower()
+        else (handle or display_name or "Reddit user")
+    )
+
+    profile_lines = []
+    if handle:
+        profile_lines.append(handle)
+    if display_name and display_name.lower() != username.lower():
+        profile_lines.append(display_name)
+
+    ui_labels = {"karma", "contributions", "reddit age", "achievements", "followers"}
+    for aside in soup.find_all("aside"):
+        raw_ps = [
+            _clean_line(" ".join(p.get_text(" ", strip=True).split()))
+            for p in aside.find_all("p")
+        ]
+        raw_ps = [line for line in raw_ps if line]
+        joined_l = " ".join(raw_ps).lower()
+        if "karma" not in joined_l and "cake day" not in joined_l:
+            continue
+        pending_count = None
+        for line in raw_ps:
+            low = line.lower()
+            if low in ui_labels:
+                if pending_count is not None:
+                    profile_lines.append(f"{line}: {pending_count}")
+                    pending_count = None
+                continue
+            if pending_count is not None:
+                profile_lines.append(pending_count)
+                pending_count = None
+            if re.fullmatch(r"[\d,]+", line):
+                pending_count = line
+                continue
+            if line not in profile_lines:
+                profile_lines.append(line)
+        break
+
+    post_lines, _ = _reddit_post_summary_lines(soup)
+    activity_lines = list(post_lines)
+    for article in soup.find_all("article"):
+        if article.find("shreddit-post") is not None:
+            continue
+        label = _clean_line(article.get("aria-label") or "")
+        body_lines = _reddit_lines_from_html(article)
+        href = next(
+            (
+                a.get("href") or ""
+                for a in article.find_all("a", href=True)
+                if "/comments/" in (a.get("href") or "")
+            ),
+            "",
+        )
+        if not body_lines and not label:
+            continue
+        if label:
+            activity_lines.append(label)
+        activity_lines.extend(body_lines[:5])
+        if href:
+            activity_lines.append(
+                href if href.startswith("http") else f"https://www.reddit.com{href}"
+            )
+
+    has_profile_meta = len(profile_lines) >= 2 and sum(len(line) for line in profile_lines) >= 25
+    if not activity_lines and not has_profile_meta:
+        return None
+
+    sections = [("Profile", profile_lines)]
+    if activity_lines:
+        sections.append(("Activity", activity_lines[:100]))
+    return _html_doc(title, url, sections)
 
 
 def reddit_html_to_html(html, url):
@@ -2030,6 +2142,10 @@ def reddit_html_to_html(html, url):
         return None
 
     path = urlparse(url).path
+    if _is_reddit_user_path(path):
+        profile = _reddit_user_to_html(soup, url)
+        if profile:
+            return profile
     if "/comments/" not in path and "/r/" in path:
         listing = _reddit_listing_to_html(soup, url)
         if listing:
@@ -3068,17 +3184,13 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
                 raw_page_url = str(page.url)
                 resolved_url = reddit_canonical_url(raw_page_url)
 
-            if (
-                not _reddit_has_tag(page_body, "shreddit-post")
-                and not _reddit_has_tag(page_body, "shreddit-comment")
-                and status_code < 400
-            ):
+            if not _reddit_has_rendered_shell(page_body, resolved_url) and status_code < 400:
                 shell_canonical = _reddit_shell_canonical(page_body)
                 if shell_canonical and shell_canonical.rstrip("/") != resolved_url.rstrip("/"):
                     try:
                         retry = await _reddit_get(session, shell_canonical, headers=html_headers)
                         retry_body = retry.text or ""
-                        if _reddit_has_tag(retry_body, "shreddit-post") or _reddit_has_tag(retry_body, "shreddit-comment"):
+                        if _reddit_has_rendered_shell(retry_body, shell_canonical):
                             page = retry
                             status_code = retry.status_code
                             page_body = retry_body
@@ -3091,9 +3203,8 @@ async def scrape_reddit_bulk(urls, timeout=15.0, cookies=None, memory=None):
                     except Exception:
                         pass
 
-            if _reddit_is_challenge_response(status_code, page_body) or (
-                not _reddit_has_tag(page_body, "shreddit-post")
-                and not _reddit_has_tag(page_body, "shreddit-comment")
+            if _reddit_is_challenge_response(status_code, page_body) or not _reddit_has_rendered_shell(
+                page_body, resolved_url
             ):
                 return SourceResult(
                     False,
