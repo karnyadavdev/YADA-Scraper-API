@@ -24,9 +24,9 @@ code change requires restarting **both** services. See
 ## What it can do
 
 - Capture a single URL or a batch of up to 100 (`/scrape/bulk`, grouped by site)
-- 28 named source extractors: medium, quora, youtube, linkedin, instagram,
+- 29 named source extractors: medium, quora, youtube, linkedin, instagram,
   reddit, hackernews, github, arxiv, crates, semantic_scholar, pubmed,
-  acl_anthology, stackexchange, remotive, clinicaltrials, discourse,
+  acl_anthology, stackexchange, remotive, wellfound, clinicaltrials, discourse,
   mastodon, sec, walmart, bestbuy, ebay, zillow, homedepot, bloomberg,
   tripadvisor, belk, perimeterx — plus a generic fallback for any other site.
   The last seven retail names are gated behind `YADA_HARD_SOURCES`.

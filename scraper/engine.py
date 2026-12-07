@@ -88,6 +88,7 @@ HTTP_ONLY_SOURCE_NAMES = frozenset({
     "acl_anthology",
     "stackexchange",
     "remotive",
+    "wellfound",
     "clinicaltrials",
     "discourse",
     "mastodon",

@@ -153,6 +153,9 @@ def source_name(url):
     if host == "remotive.com" or host.endswith(".remotive.com"):
         return "remotive"
 
+    if host == "wellfound.com" or host.endswith(".wellfound.com"):
+        return "wellfound"
+
     if host == "clinicaltrials.gov" or host.endswith(".clinicaltrials.gov"):
         return "clinicaltrials"
 
@@ -229,7 +232,7 @@ async def source_scrape(url, cookies=None, structured=False, solve_challenges=Fa
         return await scrape_reddit(url, cookies=cookies)
     if name == "hackernews":
         return await scrape_hackernews(url)
-    if name in {"semantic_scholar", "pubmed", "github", "arxiv", "acl_anthology"} and not structured:
+    if name in {"semantic_scholar", "github", "arxiv", "acl_anthology"} and not structured:
         # Structured/approximate implementations remain available to bulk
         # dispatch, while exact single pages use the richer generic receiver.
         return None
@@ -245,6 +248,8 @@ async def source_scrape(url, cookies=None, structured=False, solve_challenges=Fa
         return await scrape_stackexchange(url)
     if name == "remotive":
         return await scrape_remotive(url)
+    if name == "wellfound":
+        return await scrape_wellfound(url)
     if name == "clinicaltrials":
         return await scrape_clinicaltrials(url)
     if name == "discourse":
@@ -347,6 +352,8 @@ async def source_bulk_scrape(
         return await scrape_stackexchange_bulk(urls)
     if name == "remotive":
         return await scrape_remotive_bulk(urls)
+    if name == "wellfound":
+        return await scrape_wellfound_bulk(urls)
     if name == "clinicaltrials":
         return await scrape_clinicaltrials_bulk(urls)
     if name == "discourse":
@@ -2459,6 +2466,121 @@ async def scrape_remotive_bulk(urls, timeout=20.0):
                     response_time=time.time() - started,
                     final_url=url,
                 ))
+    return results
+
+
+def wellfound_next_data_to_html(raw, url):
+    soup = BeautifulSoup(raw or "", "lxml")
+    node = soup.find("script", id="__NEXT_DATA__")
+    if not node:
+        return "", False
+    try:
+        data = json.loads(node.string or node.get_text() or "{}")
+    except (TypeError, ValueError):
+        return "", False
+
+    jobs = {}
+    startups = {}
+
+    def visit(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if isinstance(key, str) and key.startswith("JobListing:") and isinstance(item, dict):
+                    jobs[key] = item
+                elif isinstance(key, str) and key.startswith("Startup:") and isinstance(item, dict):
+                    startups[key] = item
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(data)
+    lines = []
+    seen = set()
+    for key, job in jobs.items():
+        title = _clean_line(job.get("title"))
+        slug = _clean_line(job.get("slug"))
+        job_id = _clean_line(str(job.get("id") or key.split(":", 1)[1]))
+        if not title or not job_id:
+            continue
+        job_url = urljoin(url, f"/jobs/{job_id}-{slug}" if slug else f"/jobs/{job_id}")
+        if job_url in seen:
+            continue
+        seen.add(job_url)
+
+        startup = job.get("startup") or {}
+        startup_ref = startup.get("__ref") if isinstance(startup, dict) else ""
+        company = startups.get(startup_ref) or (startup if isinstance(startup, dict) else {})
+        company_name = _clean_line(company.get("name") or company.get("slug"))
+        locations = job.get("locationNames") or []
+        if isinstance(locations, str):
+            locations = [locations]
+        remote_locations = job.get("acceptedRemoteLocationNames") or []
+        if isinstance(remote_locations, str):
+            remote_locations = [remote_locations]
+        role = job.get("primaryRole") or {}
+        role_name = _clean_line(role.get("name") if isinstance(role, dict) else role)
+
+        parts = [title]
+        if company_name:
+            parts.append(company_name)
+        if locations:
+            parts.append(", ".join(_clean_line(value) for value in locations if _clean_line(value)))
+        if job.get("remote"):
+            parts.append("Remote")
+        if remote_locations:
+            parts.append("Remote locations: " + ", ".join(_clean_line(value) for value in remote_locations if _clean_line(value)))
+        compensation = _clean_line(job.get("compensation"))
+        if compensation:
+            parts.append(compensation)
+        if role_name:
+            parts.append(role_name)
+        parts.append(job_url)
+        lines.append(" | ".join(part for part in parts if part))
+
+    if not lines:
+        return "", False
+    return _html_doc("Wellfound jobs", url, [("Jobs", lines[:60])]), True
+
+
+async def scrape_wellfound(url, timeout=20.0):
+    started = time.time()
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": CHROME120_MAC_UA,
+    }
+    try:
+        async with AsyncSession(impersonate="chrome120", timeout=timeout) as session:
+            response = await safe_get(session, url, headers=headers)
+        html, ok = wellfound_next_data_to_html(response.text or "", url)
+        return SourceResult(
+            ok and response.status_code < 400,
+            html=html if ok else "",
+            status_code=response.status_code,
+            reason="Wellfound embedded jobs source path" if ok else "Wellfound embedded jobs source path returned no job records",
+            response_time=time.time() - started,
+            final_url=str(response.url or url),
+        )
+    except Exception as exc:
+        return SourceResult(
+            False,
+            status_code=0,
+            reason=f"Wellfound source path failed: {type(exc).__name__}",
+            response_time=time.time() - started,
+            final_url=url,
+        )
+
+
+async def scrape_wellfound_bulk(urls, timeout=20.0):
+    results = [None] * len(urls)
+    sem = asyncio.Semaphore(6)
+
+    async def one(idx, url):
+        async with sem:
+            results[idx] = await scrape_wellfound(url, timeout=timeout)
+
+    await asyncio.gather(*(one(idx, url) for idx, url in enumerate(urls)))
     return results
 
 
