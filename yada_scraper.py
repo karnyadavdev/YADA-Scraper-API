@@ -23,7 +23,13 @@ if sys.platform == "win32":
 
 from scraper import ScraperEngine
 from scraper.engine import _http_attempt_timeout, _scrape_budget
-from scraper.proxy_config import proxy_enabled, proxy_insecure, proxy_timeout_bonus
+from scraper.proxy_config import (
+    proxy_enabled,
+    proxy_insecure,
+    proxy_pool_status,
+    proxy_timeout_bonus,
+    proxy_urls,
+)
 from scraper.safe_http import request_timeout_seconds
 from scraper.source_fast_paths import hard_source_status, source_name
 from scraper.url_safety import UnsafeUrlError, normalize_public_url
@@ -742,6 +748,8 @@ async def health():
         "http_timeout": request_timeout_seconds(),
         "http_attempt_timeout": _http_attempt_timeout(),
         "proxy_timeout_bonus": proxy_timeout_bonus(),
+        "proxy_count": len(proxy_urls()),
+        "proxy_pool": proxy_pool_status(),
         "scrape_budget": _scrape_budget(),
         "memory_admin": "enabled" if (
             os.getenv("YADA_ADMIN_API_KEY", "").strip()

@@ -67,6 +67,20 @@ def allow_test_urls(monkeypatch):
     return seen
 
 
+@pytest.fixture(autouse=True)
+def _isolated_proxy_pool(tmp_path, monkeypatch):
+    from scraper import proxy_config
+
+    for key in ("YADA_PROXY", "YADA_PROXIES", "YADA_PROXY_OFF", "HTTPS_PROXY",
+                "HTTP_PROXY", "YADA_PROXY_DOMAINS", "YADA_PROXY_STATE_PATH",
+                "YADA_PROXY_INSECURE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("YADA_PROXY_STATE_PATH", str(tmp_path / "proxy_state.json"))
+    proxy_config.reset_proxy_pool()
+    yield
+    proxy_config.reset_proxy_pool()
+
+
 @pytest.mark.asyncio
 async def test_redirects_are_manually_validated_and_sensitive_headers_are_stripped(
     allow_test_urls,
@@ -289,3 +303,76 @@ async def test_referer_survives_same_origin_redirect(allow_test_urls):
 
     _, _, second_kwargs = session.calls[1]
     assert second_kwargs["headers"]["Referer"] == "https://start.example/"
+
+
+PROXY_ONE = "http://scraperapi:key-one@proxy-server.scraperapi.com:8001"
+PROXY_TWO = "http://scraperapi:key-two@proxy-server.scraperapi.com:8001"
+QUOTA_BODY = b"You have exhausted the API Credits available in this monthly cycle."
+
+
+def _stub_zero_credits(monkeypatch):
+    from scraper import proxy_config
+
+    async def fake_credits(url):
+        return 0
+
+    monkeypatch.setattr(proxy_config, "_scraperapi_credits_left", fake_credits)
+
+
+@pytest.mark.asyncio
+async def test_quota_exhausted_proxy_fails_over_and_is_skipped_next_time(
+    allow_test_urls, monkeypatch
+):
+    monkeypatch.setenv("YADA_PROXIES", f"{PROXY_ONE},{PROXY_TWO}")
+    _stub_zero_credits(monkeypatch)
+    session = FakeSession(
+        [
+            FakeResponse(403, chunks=[QUOTA_BODY], url="https://old.reddit.com/r/x"),
+            FakeResponse(200, chunks=[b"ok"], url="https://old.reddit.com/r/x"),
+        ]
+    )
+
+    response = await safe_request(session, "GET", "https://old.reddit.com/r/x")
+
+    assert response.content == b"ok"
+    assert "key-one" in session.calls[0][2]["proxies"]["https"]
+    assert "key-two" in session.calls[1][2]["proxies"]["https"]
+
+    second_session = FakeSession(
+        [FakeResponse(200, chunks=[b"ok2"], url="https://old.reddit.com/r/x")]
+    )
+    response = await safe_request(second_session, "GET", "https://old.reddit.com/r/x")
+
+    assert response.content == b"ok2"
+    assert len(second_session.calls) == 1
+    assert "key-two" in second_session.calls[0][2]["proxies"]["https"]
+
+
+@pytest.mark.asyncio
+async def test_all_proxies_exhausted_falls_back_to_direct(allow_test_urls, monkeypatch):
+    monkeypatch.setenv("YADA_PROXIES", f"{PROXY_ONE},{PROXY_TWO}")
+    _stub_zero_credits(monkeypatch)
+    session = FakeSession(
+        [
+            FakeResponse(403, chunks=[QUOTA_BODY], url="https://old.reddit.com/r/x"),
+            FakeResponse(403, chunks=[QUOTA_BODY], url="https://old.reddit.com/r/x"),
+            FakeResponse(200, chunks=[b"direct"], url="https://old.reddit.com/r/x"),
+        ]
+    )
+
+    response = await safe_request(session, "GET", "https://old.reddit.com/r/x")
+
+    assert response.content == b"direct"
+    assert session.calls[2][2]["proxies"] == {}
+
+
+@pytest.mark.asyncio
+async def test_non_pool_domain_stays_direct_with_proxy_pool(allow_test_urls, monkeypatch):
+    monkeypatch.setenv("YADA_PROXIES", f"{PROXY_ONE},{PROXY_TWO}")
+    monkeypatch.setenv("YADA_PROXY_DOMAINS", "reddit.com")
+    session = FakeSession([FakeResponse(200, chunks=[b"ok"], url="https://example.com/")])
+
+    response = await safe_request(session, "GET", "https://example.com/")
+
+    assert response.content == b"ok"
+    assert session.calls[0][2]["proxies"] == {}

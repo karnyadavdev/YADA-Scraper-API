@@ -12,10 +12,14 @@ from scraper.proxy_config import (
 
 
 @pytest.fixture(autouse=True)
-def _clear_proxy_env(monkeypatch):
-    for key in ("YADA_PROXY", "YADA_PROXY_OFF", "HTTPS_PROXY", "HTTP_PROXY",
-                "YADA_PROXY_TIMEOUT_BONUS"):
+def _clear_proxy_env(tmp_path, monkeypatch):
+    for key in ("YADA_PROXY", "YADA_PROXIES", "YADA_PROXY_OFF", "HTTPS_PROXY", "HTTP_PROXY",
+                "YADA_PROXY_TIMEOUT_BONUS", "YADA_PROXY_DOMAINS", "YADA_PROXY_STATE_PATH"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("YADA_PROXY_STATE_PATH", str(tmp_path / "proxy_state.json"))
+    proxy_config.reset_proxy_pool()
+    yield
+    proxy_config.reset_proxy_pool()
 
 
 def test_proxy_is_off_by_default():
@@ -146,6 +150,53 @@ def test_timeout_bonus_is_zero_without_a_proxy(monkeypatch):
     assert proxy_timeout_bonus() == 0.0
     monkeypatch.setenv("YADA_PROXY", "http://1.2.3.4:8080")
     assert proxy_timeout_bonus() == 42.0
+
+
+def test_proxy_urls_uses_plural_pool_in_order(monkeypatch):
+    monkeypatch.setenv(
+        "YADA_PROXIES",
+        "http://scraperapi:one@proxy-server.scraperapi.com:8001,"
+        "http://scraperapi:two@proxy-server.scraperapi.com:8001",
+    )
+    assert proxy_config.proxy_urls() == [
+        "http://scraperapi:one@proxy-server.scraperapi.com:8001",
+        "http://scraperapi:two@proxy-server.scraperapi.com:8001",
+    ]
+    assert proxy_url() == "http://scraperapi:one@proxy-server.scraperapi.com:8001"
+
+
+def test_proxy_off_disables_plural_pool(monkeypatch):
+    monkeypatch.setenv("YADA_PROXIES", "http://1.2.3.4:8080,http://5.6.7.8:8080")
+    monkeypatch.setenv("YADA_PROXY_OFF", "1")
+    assert proxy_config.proxy_urls() == []
+    assert proxy_url() is None
+
+
+@pytest.mark.asyncio
+async def test_exhausted_proxy_is_skipped_until_account_recovers(monkeypatch):
+    first = "http://scraperapi:one@proxy-server.scraperapi.com:8001"
+    second = "http://scraperapi:two@proxy-server.scraperapi.com:8001"
+    calls = []
+
+    async def fake_credits(url):
+        calls.append(url)
+        return 0
+
+    monkeypatch.setattr(proxy_config, "_scraperapi_credits_left", fake_credits)
+    proxy_config._record_proxy_state(first, "exhausted", delay=3600.0)
+
+    assert await proxy_config.resolve_proxy_urls([first, second]) == [second]
+    assert calls == []
+
+    proxy_config._record_proxy_state(first, "exhausted", delay=-1)
+    monkeypatch.setattr(proxy_config, "_scraperapi_credits_left", lambda url: _coro(500))
+
+    assert await proxy_config.resolve_proxy_urls([first, second]) == [first, second]
+    assert proxy_config.proxy_pool_status() == []
+
+
+async def _coro(value):
+    return value
 
 
 def test_timeout_bonus_clamps_bad_and_out_of_range_values(monkeypatch):

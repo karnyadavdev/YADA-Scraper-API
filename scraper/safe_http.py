@@ -6,10 +6,13 @@ import os
 from urllib.parse import urljoin, urlsplit
 
 from .proxy_config import (
-    curl_proxies_for,
+    proxy_insecure,
+    proxy_matches,
     proxy_timeout_bonus,
-    proxy_timeout_bonus_for,
-    verify_for,
+    proxy_urls,
+    record_proxy_failure,
+    record_proxy_success,
+    resolve_proxy_urls,
 )
 from .url_safety import normalize_public_url
 
@@ -130,6 +133,33 @@ async def _read_bounded(response, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def _is_proxy_failure(exc: BaseException) -> bool:
+    name = type(exc).__name__.lower()
+    message = str(exc).lower()
+    return "proxy" in name or "proxy" in message or "407" in message
+
+
+def _is_scraperapi_proxy(proxy_url_value: str) -> bool:
+    try:
+        host = (urlsplit(proxy_url_value).hostname or "").lower()
+    except ValueError:
+        return False
+    return host.endswith("scraperapi.com")
+
+
+def _looks_like_quota_exhausted(body: bytes) -> bool:
+    text = body.decode("utf-8", errors="replace").lower()
+    markers = (
+        "exhausted",
+        "api credits",
+        "credits available",
+        "not enough credits",
+        "out of credits",
+        "quota",
+    )
+    return any(marker in text for marker in markers)
+
+
 async def safe_request(
     session,
     method: str,
@@ -157,27 +187,92 @@ async def safe_request(
     limit = max_response_bytes() if response_limit is None else response_limit
     history = []
 
-    for hop in range(max_redirects + 1):
-        current_kwargs["timeout"] = resolve_request_timeout(
-            session,
-            declared_timeout,
-            bonus=proxy_timeout_bonus_for(current_url),
-        )
-        current_kwargs["proxies"] = curl_proxies_for(current_url)
-        current_kwargs["verify"] = verify_for(current_url)
-        response = await session.request(
-            current_method,
-            current_url,
-            allow_redirects=False,
-            stream=True,
-            **current_kwargs,
-        )
+    configured_proxies = proxy_urls()
+    pool_initialized = False
+    selected_proxy: str | None = None
+    remaining_proxies: list[str] = []
+
+    def _advance_proxy() -> bool:
+        nonlocal selected_proxy
+        if remaining_proxies:
+            selected_proxy = remaining_proxies.pop(0)
+            return True
+        if selected_proxy is not None:
+            selected_proxy = None
+            return True
+        return False
+
+    hop = 0
+    while hop <= max_redirects:
+        response = None
+        using_proxy: str | None = None
+        while True:
+            if (
+                configured_proxies
+                and not pool_initialized
+                and proxy_matches(current_url)
+            ):
+                eligible = await resolve_proxy_urls(configured_proxies)
+                selected_proxy = eligible[0] if eligible else None
+                remaining_proxies = eligible[1:]
+                pool_initialized = True
+
+            using_proxy = (
+                selected_proxy
+                if selected_proxy and proxy_matches(current_url)
+                else None
+            )
+            current_kwargs["timeout"] = resolve_request_timeout(
+                session,
+                declared_timeout,
+                bonus=proxy_timeout_bonus() if using_proxy else 0.0,
+            )
+            current_kwargs["proxies"] = (
+                {"http": using_proxy, "https": using_proxy} if using_proxy else {}
+            )
+            current_kwargs["verify"] = not (using_proxy and proxy_insecure())
+            try:
+                response = await session.request(
+                    current_method,
+                    current_url,
+                    allow_redirects=False,
+                    stream=True,
+                    **current_kwargs,
+                )
+            except Exception as exc:
+                if using_proxy and _is_proxy_failure(exc):
+                    await record_proxy_failure(
+                        using_proxy,
+                        suspected_exhausted=("407" in str(exc)),
+                    )
+                    if _advance_proxy():
+                        continue
+                raise
+
+            if (
+                using_proxy
+                and _is_scraperapi_proxy(using_proxy)
+                and response.status_code == 403
+            ):
+                body = await _read_bounded(response, limit)
+                if _looks_like_quota_exhausted(body):
+                    await record_proxy_failure(using_proxy, suspected_exhausted=True)
+                    if _advance_proxy():
+                        continue
+                response.content = body
+                response.history = history
+                record_proxy_success(using_proxy)
+                return response
+            break
+
         response.url = str(response.url or current_url)
         location = response.headers.get("location")
         is_redirect = response.status_code in {301, 302, 303, 307, 308} and location
         if not is_redirect:
             response.content = await _read_bounded(response, limit)
             response.history = history
+            if using_proxy:
+                record_proxy_success(using_proxy)
             return response
 
         if hop >= max_redirects:
@@ -213,6 +308,7 @@ async def safe_request(
             for body_key in ("data", "json", "files", "multipart"):
                 current_kwargs.pop(body_key, None)
         current_url = next_url
+        hop += 1
 
     raise TooManyRedirectsError(f"Redirect limit of {max_redirects} exceeded")
 

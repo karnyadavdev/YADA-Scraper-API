@@ -80,7 +80,7 @@ Notes:
   manually, max 5 hops
 - Caps: URL 4096 chars, response body 8 MiB (`YADA_MAX_RESPONSE_BYTES`),
   returned content 8 MiB (`YADA_MAX_CONTENT_BYTES`), request body 256 KiB
-- Test suite: 278 offline tests, no network needed; CI runs ruff plus pytest
+- Test suite: 284 offline tests, no network needed; CI runs ruff plus pytest
   on every push to `main` and on pull requests
 
 ## Usage
@@ -171,6 +171,7 @@ Read via `os.getenv`/`os.environ` across `yada_scraper.py` and `scraper/`.
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `YADA_PROXY` | proxy URL (also honours `HTTPS_PROXY` / `HTTP_PROXY`) | inherited from shell, else off |
+| `YADA_PROXIES` | ordered proxy failover pool, comma-separated proxy URLs | unset = single legacy proxy |
 | `YADA_PROXY_OFF` | force proxying off even if the shell sets one | `0` |
 | `YADA_PROXY_DOMAINS` | **per-domain pool**: only these hosts use the proxy, everything else goes direct | unset = proxy everything |
 | `YADA_PROXY_INSECURE` | disable TLS verification for proxied hosts | `0` |
@@ -181,6 +182,12 @@ stays clean and `proxies`/`verify`/timeout bonus are applied per request and
 per redirect hop. The default pool shape is reddit-only
 (`reddit.com,*.reddit.com,redd.it,*.redd.it`). `/health` reports the current
 state as `proxy: off | on | on-insecure`.
+
+With `YADA_PROXIES`, proxies are tried in order. When a proxy's quota is
+exhausted it is skipped entirely until its ScraperAPI `/account` endpoint
+shows credits again (checked lazily, only when a proxied request needs it),
+then it becomes primary again automatically. If every proxy is exhausted,
+the request goes direct instead of retrying dead proxies.
 
 ## Integration with askKara
 
